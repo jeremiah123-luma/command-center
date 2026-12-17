@@ -24,8 +24,27 @@ const SESSION_COOKIE = "cc_session";
 const SESSION_DAYS = 90;
 const CANVAS_CACHE_SECONDS = 600;
 
+// Sent with every answer: no framing (clickjacking), no MIME sniffing, no referrer leaking the path, HTTPS only.
+const SECURITY_HEADERS = {
+  "X-Frame-Options": "DENY",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Strict-Transport-Security": "max-age=31536000",
+};
+
 export default {
   async fetch(request, env, ctx) {
+    const res = await route(request, env, ctx);
+    const out = new Response(res.body, res);   // asset and redirect responses have read-only headers
+    for (const [k, v] of Object.entries(SECURITY_HEADERS)) if (!out.headers.has(k)) out.headers.set(k, v);
+    return out;
+  },
+  async scheduled(event, env, ctx) {
+    return scheduled(event, env, ctx);
+  },
+};
+
+async function route(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
 
@@ -92,18 +111,17 @@ export default {
       console.error(err);
       return json({ error: String(err && err.message || err) }, 500);
     }
-  },
+}
 
-  // Cron (see wrangler.toml [triggers]): warm the Canvas cache so the app opens instantly, and read the car's battery
-  // at its scheduled times (morning before the leave time, midday, evening, late night).
-  async scheduled(event, env, ctx) {
+// Cron (see wrangler.toml [triggers]): warm the Canvas cache so the app opens instantly, and read the car's battery
+// at its scheduled times (morning before the leave time, midday, evening, late night).
+async function scheduled(event, env, ctx) {
     ctx.waitUntil(getCanvas(env, true).then(r => { if (r.ok) console.log(`canvas warm ok: ${r.items.length} items`); else console.error(`canvas warm failed: ${r.error}`); }).catch(() => {})
       .then(() => syncDeadlinesToCalendar(env)).then(r => { if (r.added?.length || r.moved?.length) console.log(`calendar sync: +${r.added.length} moved ${r.moved.length}`); })
       .catch(e => console.error(`calendar sync: ${e.message || e}`))
       .then(() => pushCron(env)).catch(e => console.error(`push cron: ${e.message || e}`)));
     ctx.waitUntil(carCron(env).catch(e => console.error(`car cron: ${e.message || e}`)));
-  },
-};
+}
 
 /* ───────────────────────── helpers ───────────────────────── */
 
@@ -214,16 +232,22 @@ async function hasSession(request, env) {
   const expect = await hmac(env.SESSION_SECRET, `${exp}.${nonce}`);
   return timingSafeEqual(sig, expect);
 }
-async function handleLoginPost(request, env) {
+// Brute-force brakes. Per IP: 5 wrong tries locks that address for 10 minutes. All addresses together: 20 wrong
+// tries in an hour locks the PIN screen for everyone for an hour, so guessing from many addresses at once can't get
+// far through a short PIN. A device that is already signed in keeps its 90-day cookie and is never locked out.
+export const LOGIN_IP_LIMIT = 5, LOGIN_IP_SECONDS = 600, LOGIN_ALL_LIMIT = 20, LOGIN_ALL_SECONDS = 3600;
+export async function handleLoginPost(request, env) {
   const form = await request.formData().catch(() => null);
   const pin = String(form?.get("pin") || "").trim();
-  // simple brute-force brake: 5 tries per 10 min per IP
   const ip = request.headers.get("cf-connecting-ip") || "local";
-  const key = `login:${ip}`;
+  const key = `login:${ip}`, allKey = "login:all";
   const tries = Number(await env.STATE.get(key)) || 0;
-  if (tries >= 5) return loginPage("Too many attempts. Try again in 10 minutes.", 429);
+  const allTries = Number(await env.STATE.get(allKey)) || 0;
+  if (allTries >= LOGIN_ALL_LIMIT) return loginPage("Too many wrong codes. The PIN screen is locked for an hour.", 429);
+  if (tries >= LOGIN_IP_LIMIT) return loginPage("Too many attempts. Try again in 10 minutes.", 429);
   if (!env.PIN || !timingSafeEqual(pin, String(env.PIN))) {
-    await env.STATE.put(key, String(tries + 1), { expirationTtl: 600 });
+    await env.STATE.put(key, String(tries + 1), { expirationTtl: LOGIN_IP_SECONDS });
+    await env.STATE.put(allKey, String(allTries + 1), { expirationTtl: LOGIN_ALL_SECONDS });
     return loginPage("Wrong code.", 401);
   }
   await env.STATE.delete(key);

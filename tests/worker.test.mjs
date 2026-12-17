@@ -2,7 +2,7 @@
 // Run with:  npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { shortCode, onTopic, getCanvas, postState, getState, placesFromEnv } from "../src/worker.js";
+import worker, { shortCode, onTopic, getCanvas, postState, getState, placesFromEnv, handleLoginPost, LOGIN_IP_LIMIT, LOGIN_ALL_LIMIT } from "../src/worker.js";
 
 // A tiny in-memory stand-in for Workers KV.
 function fakeKV() {
@@ -94,4 +94,30 @@ test("home coordinates come from the HOME_LATLON secret, and nothing is returned
   assert.deepEqual(placesFromEnv({ EXAMS_JSON: "not json" }).exams, []);
   assert.deepEqual(placesFromEnv({ EXAMS_JSON: JSON.stringify([{ ...exam, kw: "(" }, { ...exam, kw: "" }]) }).exams, []);
   assert.equal(shortCode("", "Fall 2026 Introductory Physics Commons (all sections)").length <= 24, true);
+});
+
+const pinTry = (env, pin, ip) => handleLoginPost(new Request("https://cc.test/login", {
+  method: "POST", headers: { "cf-connecting-ip": ip }, body: new URLSearchParams({ pin }),
+}), env);
+
+test("wrong PINs from one address lock that address", async () => {
+  const env = { PIN: "4821", SESSION_SECRET: "s", STATE: fakeKV() };
+  for (let i = 0; i < LOGIN_IP_LIMIT; i++) assert.equal((await pinTry(env, "0000", "1.1.1.1")).status, 401);
+  assert.equal((await pinTry(env, "4821", "1.1.1.1")).status, 429, "even the right PIN waits out the lock");
+  assert.equal((await pinTry(env, "4821", "2.2.2.2")).status, 302, "another address still gets in");
+});
+
+test("wrong PINs spread over many addresses lock the PIN screen for everyone", async () => {
+  const env = { PIN: "4821", SESSION_SECRET: "s", STATE: fakeKV() };
+  for (let i = 0; i < LOGIN_ALL_LIMIT; i++) assert.equal((await pinTry(env, "0000", `10.0.0.${i}`)).status, 401);
+  assert.equal((await pinTry(env, "4821", "9.9.9.9")).status, 429, "a fresh address is locked too");
+});
+
+test("every answer carries the security headers, including static files and redirects", async () => {
+  const env = { STATE: fakeKV(), ASSETS: { fetch: async () => new Response("hi", { headers: { "content-type": "text/plain" } }) } };
+  for (const path of ["/manifest.webmanifest", "/", "/api/health"]) {
+    const r = await worker.fetch(new Request("https://cc.test" + path), env, {});
+    assert.equal(r.headers.get("x-frame-options"), "DENY", path);
+    assert.equal(r.headers.get("x-content-type-options"), "nosniff", path);
+  }
 });
